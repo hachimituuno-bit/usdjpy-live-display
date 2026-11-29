@@ -137,9 +137,9 @@ def main():
         print('MANUAL PREVIEW: no SMTP send.', flush=True)
         return
 
-    # UTC cron is only the trigger; enforce the actual JST window as well.
-    if local.weekday() not in (5, 6) or not (1 <= local.hour <= 6):
-        print('Outside automatic weekend 01:00-06:59 JST window; no action.', flush=True)
+    # Cron schedules 01:00-06:00 JST; delayed starts are allowed all weekend.
+    if local.weekday() not in (5, 6):
+        print('Outside automatic weekend (Saturday/Sunday JST); no action.', flush=True)
         return
 
     day = local.date().isoformat()
