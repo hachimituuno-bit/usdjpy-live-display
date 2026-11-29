@@ -1,4 +1,4 @@
-"""Weekend race posting: JST 01:00 initial, 02:00-06:00 publication-gated retries.
+"""Weekend race posting: JST 01:03-06:33 scheduled checks; delayed weekend starts allowed.
 
 Manual dispatch intentionally bypasses all publication/duplicate/state restrictions.
 Automatic SMTP retries require a complete, successful Blogger public-feed check.
@@ -19,6 +19,8 @@ STATE = Path('keiba_new/posting_state.json')
 ARCHIVE = Path('keiba_new/pending_articles')
 JST = ZoneInfo('Asia/Tokyo')
 UTC = timezone.utc
+MAX_AUTO_SENDS = 6
+AUTO_SEND_INTERVAL = timedelta(minutes=60)
 BLOG_FEED = 'https://hachinosuke7.blogspot.com/feeds/posts/default'
 
 
@@ -137,7 +139,7 @@ def main():
         print('MANUAL PREVIEW: no SMTP send.', flush=True)
         return
 
-    # Cron schedules 01:00-06:00 JST; delayed starts are allowed all weekend.
+    # Cron schedules 01:03-06:33 JST; delayed starts are allowed all weekend.
     if local.weekday() not in (5, 6):
         print('Outside automatic weekend (Saturday/Sunday JST); no action.', flush=True)
         return
@@ -165,6 +167,20 @@ def main():
         item['last_error'] = 'Blogger feed unavailable; automatic SMTP deferred'
         save(state)
         raise RuntimeError(item['last_error'])
+
+    # Count only automatic SMTP attempts, including uncertain deliveries.
+    # Legacy records conservatively use their existing attempt count.
+    sends = item.get('auto_send_attempts', item.get('attempts', 0))
+    if sends >= MAX_AUTO_SENDS:
+        raise RuntimeError(f'{day}: automatic SMTP limit reached ({sends}); publication not verified')
+    last_send = item.get('last_auto_send_utc') or item.get('smtp_accepted_utc')
+    if not last_send and item.get('first_send_utc'):
+        last_send = item.get('last_attempt_utc') or item['first_send_utc']
+    if last_send:
+        next_send = datetime.fromisoformat(last_send) + AUTO_SEND_INTERVAL
+        if datetime.now(UTC) < next_send:
+            print('AUTO SMTP COOLDOWN:', day, 'next eligible UTC:', next_send.isoformat(), flush=True)
+            return
 
     # Confirmed absent in public feed: retry even if a previous SMTP call was
     # accepted. A delayed Blogger publication can still produce a duplicate.
@@ -215,6 +231,8 @@ def main():
     # was attempted, but does not block later scheduled retries if still absent.
     item['status'] = 'delivery_uncertain'
     item.setdefault('first_send_utc', datetime.now(UTC).isoformat())
+    item['auto_send_attempts'] = sends + 1
+    item['last_auto_send_utc'] = datetime.now(UTC).isoformat()
     persist_pre_send(state, archive)
     code = run([sys.executable, 'keiba_new/keiba_new_blog_post.py', '--send', '--archived-article', str(archive)])
     if code == 0:
