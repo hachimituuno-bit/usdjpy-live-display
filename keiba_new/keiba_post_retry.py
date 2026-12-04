@@ -1,5 +1,15 @@
 """Weekend race posting: JST 01:03-06:33 scheduled checks; delayed weekend starts allowed.
 
+FRIDAY MODE: on Friday (JST) the automatic path targets that weekend's
+Saturday (+1 day) and Sunday (+2 days) instead of the current day, so both
+articles can be generated and posted on Friday afternoon/evening, after the
+weekend entry lists with horse numbers are published (Fri 09:00-10:00 JST).
+Each target day is processed independently with the same state handling as
+the weekend path (public-feed check, duplicate suppression, persist_pre_send,
+max 6 automatic sends per target day, 60-minute interval). A failure for one
+target day does not skip the other; failures are reported after both days
+have been attempted.
+
 Manual dispatch intentionally bypasses all publication/duplicate/state restrictions.
 Automatic SMTP retries require a complete, successful Blogger public-feed check.
 """
@@ -116,36 +126,31 @@ def run(cmd):
     return subprocess.run(cmd, check=False).returncode
 
 
-def main():
-    now = datetime.now(UTC)
-    local = now.astimezone(JST)
-    manual = os.getenv('EVENT_NAME') == 'workflow_dispatch'
-    publish = (os.getenv('PUBLISH') or 'true').lower() == 'true'
-    requested = (os.getenv('RACE_DATE') or '').strip()
-    if requested:
-        date.fromisoformat(requested)
+def automatic_targets(local_day):
+    """Target race dates for an automatic (scheduled) run, by JST weekday.
 
-    if manual:
-        # Explicit operator request: NO feed check, duplicate suppression,
-        # persisted-state gate, or schedule/date restriction. Preview is send-free.
-        day = requested or local.date().isoformat()
-        print('MANUAL UNRESTRICTED:', day, 'publish=', publish, flush=True)
-        if run([sys.executable, 'keiba_new/keiba_new_all_races.py', '--date', day]) != 0:
-            sys.exit(1)
-        if run([sys.executable, 'keiba_new/keiba_new_blog_post.py']) != 0:
-            sys.exit(1)
-        if publish:
-            sys.exit(run([sys.executable, 'keiba_new/keiba_new_blog_post.py', '--send']))
-        print('MANUAL PREVIEW: no SMTP send.', flush=True)
-        return
+    Friday -> Saturday (+1) and Sunday (+2) of the same weekend (Friday mode).
+    Saturday / Sunday -> that day only (unchanged weekend behaviour).
+    Any other weekday -> no automatic targets.
+    """
+    weekday = local_day.weekday()
+    if weekday == 4:  # Friday JST
+        return [local_day + timedelta(days=1), local_day + timedelta(days=2)]
+    if weekday in (5, 6):  # Saturday / Sunday JST
+        return [local_day]
+    return []
 
-    # Cron schedules 01:03-06:33 JST; delayed starts are allowed all weekend.
-    if local.weekday() not in (5, 6):
-        print('Outside automatic weekend (Saturday/Sunday JST); no action.', flush=True)
-        return
 
-    day = local.date().isoformat()
-    state = load()
+def process_day(day, state, now):
+    """Process one target race date through the automatic path.
+
+    This is the original weekend logic, unchanged in behaviour: it returns
+    normally when the article is verified published, is in SMTP cooldown, or
+    was accepted by SMTP, and raises RuntimeError when the run must be marked
+    failed (feed unavailable, generation failure, send limit, SMTP failure).
+    `state` is the shared posting-state dict; `now` is the UTC start time of
+    this day's processing.
+    """
     item = state.setdefault(day, {'status': 'pending'})
     if item.get('status') == 'published':
         print('ALREADY VERIFIED PUBLISHED:', day, item.get('public_url', ''), flush=True)
@@ -246,6 +251,54 @@ def main():
     item['last_error'] = 'SMTP failed; delivery uncertain; will recheck public feed next run'
     save(state)
     raise RuntimeError(item['last_error'])
+
+
+def main():
+    now = datetime.now(UTC)
+    local = now.astimezone(JST)
+    manual = os.getenv('EVENT_NAME') == 'workflow_dispatch'
+    publish = (os.getenv('PUBLISH') or 'true').lower() == 'true'
+    requested = (os.getenv('RACE_DATE') or '').strip()
+    if requested:
+        date.fromisoformat(requested)
+
+    if manual:
+        # Explicit operator request: NO feed check, duplicate suppression,
+        # persisted-state gate, or schedule/date restriction. Preview is send-free.
+        day = requested or local.date().isoformat()
+        print('MANUAL UNRESTRICTED:', day, 'publish=', publish, flush=True)
+        if run([sys.executable, 'keiba_new/keiba_new_all_races.py', '--date', day]) != 0:
+            sys.exit(1)
+        if run([sys.executable, 'keiba_new/keiba_new_blog_post.py']) != 0:
+            sys.exit(1)
+        if publish:
+            sys.exit(run([sys.executable, 'keiba_new/keiba_new_blog_post.py', '--send']))
+        print('MANUAL PREVIEW: no SMTP send.', flush=True)
+        return
+
+    # Automatic schedule: Friday (JST) pre-posts Saturday + Sunday;
+    # Saturday/Sunday process their own day only. Cron windows are in the
+    # workflow YAML; the weekday decision is made here from the JST date.
+    targets = automatic_targets(local.date())
+    if not targets:
+        print('Outside automatic schedule (Friday/Saturday/Sunday JST); no action.', flush=True)
+        return
+
+    state = load()
+    failures = []
+    for target in targets:
+        day = target.isoformat()
+        print('AUTOMATIC TARGET:', day, flush=True)
+        try:
+            process_day(day, state, datetime.now(UTC))
+        except RuntimeError as exc:
+            # One day's failure must not skip the other target day (Friday
+            # mode processes two days). State changes made before the
+            # failure have already been saved by process_day/persist_pre_send.
+            failures.append(f'{day}: {exc}')
+            print('TARGET FAILED (continuing with remaining days):', day, exc, flush=True)
+    if failures:
+        raise RuntimeError('Automatic posting failed for: ' + '; '.join(failures))
 
 
 if __name__ == '__main__':
