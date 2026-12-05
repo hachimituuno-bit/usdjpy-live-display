@@ -11,14 +11,19 @@
     "attempts": 3,
     "first_send_utc": "2026-11-21T21:33:00.091470+00:00",
     "last_attempt_utc": "2026-11-22T09:32:07.109790+00:00",
-    "last_error": "SMTP accepted; awaiting public Blogger verification",
-    "next_attempt_utc": "2026-11-22T10:32:07.109790+00:00",
+    "public_url": "https://hachinosuke7.blogspot.com/2026/11/20261122_0104356402.html",
+    "published_verified_utc": "2026-12-05T18:36:28.065898+00:00",
     "smtp_accepted_utc": "2026-11-22T09:32:09.581784+00:00",
-    "status": "awaiting_publication"
+    "status": "published"
   },
   "2026-12-05": {
     "public_url": "https://hachinosuke7.blogspot.com/2026/12/2026125_0900310049.html",
     "published_verified_utc": "2026-12-04T23:07:13.183032+00:00",
+    "status": "published"
+  },
+  "2026-12-06": {
+    "public_url": "https://hachinosuke7.blogspot.com/2026/12/2026126_0207021506.html",
+    "published_verified_utc": "2026-12-05T18:36:28.362612+00:00",
     "status": "published"
   }
 }
