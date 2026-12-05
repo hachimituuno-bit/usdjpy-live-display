@@ -1,15 +1,23 @@
 name: Keiba NEW 36 races (independent)
 on:
   schedule:
-    # Friday mode (JRA edition): Friday 12:03-21:33 JST every 30 min
-    # = Friday 03:03-12:33 UTC. Friday runs target Saturday (+1) only.
-    - cron: '3,33 3-12 * * 5'
-    # Saturday daytime: Saturday 10:03-21:33 JST every 30 min
-    # = Saturday 01:03-12:33 UTC. JRA publishes Sunday's entry list at
-    # 10:00 JST Saturday; these runs target Saturday and Sunday (+1).
-    - cron: '3,33 1-12 * * 6'
-    # Saturday/Sunday 01:03-06:33 JST = Friday/Saturday 16:03-21:33 UTC.
-    - cron: '3,33 16-21 * * 5,6'
+    # Friday mode (JRA edition): Friday 14:03-21:33 JST every 30 min
+    # = Friday 05:03-12:33 UTC. Friday runs target Saturday (+1) only.
+    # The 14:00 JST start leaves a margin after JRA's Friday-morning
+    # publication of Saturday's entry list.
+    - cron: '3,33 5-12 * * 5'
+    # Saturday daytime: Saturday 14:03-21:33 JST every 30 min
+    # = Saturday 05:03-12:33 UTC. JRA publishes Sunday's entry list at
+    # 10:00 JST Saturday; the 14:00 JST start leaves a margin. These
+    # runs target Saturday and Sunday (+1).
+    - cron: '3,33 5-12 * * 6'
+    # Saturday/Sunday 01:03-02:53 JST every 10 min, 03:03-06:33 JST every
+    # 30 min = Friday/Saturday 16:03-17:53 and 18:03-21:33 UTC (20 runs/day,
+    # merged from blog-keiba-fix). Extra runs are mostly publication checks:
+    # automatic SMTP stays capped at 6 sends/day with a 60-minute interval
+    # in keiba_post_retry.py.
+    - cron: '3,13,23,33,43,53 16,17 * * 5,6'
+    - cron: '3,33 18-21 * * 5,6'
   workflow_dispatch:
     inputs:
       date:
@@ -57,12 +65,19 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch origin main || true
           git add -f keiba_new/posting_state.json
-          if git diff --cached --quiet; then
+          # A pre-send commit may already exist locally: persist_pre_send()
+          # commits before SMTP and raises if its push fails. The old check
+          # below saw a clean tree in that case and exited 0 without pushing,
+          # so the record vanished with the runner. Push unpushed commits too.
+          if git diff --cached --quiet && [ -z "$(git log origin/main..HEAD --oneline)" ]; then
             echo 'No state changes.'
             exit 0
           fi
-          git commit -m 'Update keiba posting delivery state'
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update keiba posting delivery state'
+          fi
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             if ! git rebase origin/main; then
