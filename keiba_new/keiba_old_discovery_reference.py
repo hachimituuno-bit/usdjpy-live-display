@@ -1,171 +1,173 @@
-"""Yahoo!競馬優先の出馬表・過去走取得。検証できないデータでは予想しない。"""
-import argparse,json,re,sys,traceback
-from datetime import datetime,date
+"""JRA公式サイトの出馬表リンク発見・検証。検証できないデータでは予想しない。
+
+Yahoo!競馬版からの変更点:
+- 発見方法: JRAトップページと「今週の開催」ページに掲載される出馬表リンク
+  (JRADBのCNAME付きURL)を種にし、出馬表ページ内の開催・レース選択リンクを
+  たどって対象日の全レースを集める。CNAME末尾の2文字はサーバー側で検証される
+  ため、URLの推測・組み立てはしない(誤った末尾ではパラメータエラーになる
+  ことを2026-12-05に実測で確認済み)。
+- rid は従来と同じ10桁形式(YY+競馬場コード2桁+回2桁+日2桁+レース番号2桁)を
+  CNAMEから合成して使うため、呼び出し側(keiba_new_all_races.py)の
+  競馬場コード対応表やレース番号の取り出しはそのまま使える。
+"""
+import argparse, json, re, sys
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urljoin,urlparse
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
-OUT=Path('keiba_production_results')
-DIAG=OUT/'diagnostics'
-_saved_diagnostics=set()
-VENUES=('札幌','函館','福島','新潟','東京','中山','中京','京都','阪神','小倉')
-S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36','Accept-Language':'ja-JP,ja;q=0.9'})
+VENUES = ('札幌', '函館', '福島', '新潟', '東京', '中山', '中京', '京都', '阪神', '小倉')
+CODES = {'01': '札幌', '02': '函館', '03': '福島', '04': '新潟', '05': '東京',
+         '06': '中山', '07': '中京', '08': '京都', '09': '阪神', '10': '小倉'}
+SEEDS = ('https://www.jra.go.jp/', 'https://www.jra.go.jp/keiba/thisweek/')
+DENMA_RE = re.compile(r'/JRADB/accessD\.html\?CNAME=(pw01dde\d{22})/([0-9A-Fa-f]{2})')
+OUT = Path('keiba_production_results')
+
+S = requests.Session()
+S.headers.update({'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36',
+                  'Accept-Language': 'ja-JP,ja;q=0.9', 'Referer': 'https://www.jra.go.jp/'})
+
 def get(url):
-    u=urlparse(url)
-    if u.scheme!='https' or u.hostname!='sports.yahoo.co.jp' or not u.path.startswith('/keiba/'):
-        raise ValueError('Unexpected URL '+url)
-    r=S.get(url,timeout=25);r.raise_for_status();r.encoding=r.apparent_encoding
-    return BeautifulSoup(r.text,'html.parser')
+    u = urlparse(url)
+    if u.scheme != 'https' or u.hostname != 'www.jra.go.jp':
+        raise ValueError('Unexpected URL ' + url)
+    r = S.get(url, timeout=30)
+    r.raise_for_status()
+    r.encoding = 'cp932'  # JRAはShift_JIS固定(apparent_encodingの誤判定対策)
+    return BeautifulSoup(r.text, 'html.parser')
+
+def parse_cname(body):
+    """CNAME本体(29文字): pw01dde + 01 + 競馬場2桁 + 年4桁 + 回2桁 + 日2桁 + レース2桁 + 日付8桁。"""
+    if len(body) != 29 or not body.startswith('pw01dde'):
+        return None
+    try:
+        venue_code = body[9:11]
+        year = int(body[11:15]); kai = int(body[15:17]); nichime = int(body[17:19])
+        race = int(body[19:21])
+        day = date(int(body[21:25]), int(body[25:27]), int(body[27:29]))
+    except ValueError:
+        return None
+    if venue_code not in CODES or not 1 <= race <= 12:
+        return None
+    return {'venue_code': venue_code, 'venue': CODES[venue_code], 'year': year,
+            'kai': kai, 'nichime': nichime, 'race': race, 'date': day}
+
+def synthetic_rid(info):
+    return f"{info['year'] % 100:02d}{info['venue_code']}{info['kai']:02d}{info['nichime']:02d}{info['race']:02d}"
+
+def harvest(soup):
+    """ページ内の全出馬表リンクを {CNAME本体: (info, URL)} で返す。"""
+    out = {}
+    for a in soup.select('a[href]'):
+        m = DENMA_RE.search(a['href'])
+        if not m:
+            continue
+        info = parse_cname(m.group(1))
+        if info:
+            out[m.group(1)] = (info, urljoin('https://www.jra.go.jp/', a['href']))
+    return out
+
 def race_links(day):
-    """Find actual Yahoo race IDs via date-verified venue lists, not YYYYMMDD URL guesses."""
-    target=f'{day.year}年{day.month}月{day.day}日'
-    found={}; errors=[]; candidates=set(); seen=set()
-    # The homepage and calendar expose real YY+venue+meeting+day IDs.
-    seeds=['https://sports.yahoo.co.jp/keiba/',
-           f'https://sports.yahoo.co.jp/keiba/schedule/list/{day.year}{day.month:02d}']
-    pattern=re.compile(r'/keiba/race/(?:list|denma|index|result)/([0-9]{8,10})(?:[/?#]|$)')
-    for url in seeds:
+    """対象日の全レースの出馬表URLを、JRAが掲載しているリンクだけから発見する。
+
+    出馬表ページの上部には同じ週末の全開催(土日両日・全競馬場)の1Rリンクと、
+    その開催の全12レースへのリンクがある。種リンクからたどり、対象日の
+    開催ごとに12レースそろうまで展開する。
+    """
+    found = {}
+    errors = []
+    # 土曜⇔日曜のペア日は同じ出馬表ページ内に相互リンクがあるため展開の種に使える。
+    if day.weekday() == 5:
+        pair = day + timedelta(days=1)
+    elif day.weekday() == 6:
+        pair = day - timedelta(days=1)
+    else:
+        pair = day
+    wanted = {day, pair}
+    known = {}
+    for url in SEEDS:
         try:
-            soup=get(url)
-            for a in soup.select('a[href]'):
-                href=urljoin(url,a['href']); m=pattern.search(href)
-                if m and m.group(1).startswith(day.strftime('%y')):
-                    candidates.add(m.group(1)[:8])
-        except Exception as e: errors.append(f'{url}: {e}')
-    # Each candidate MUST be checked against the actual date printed on the list page.
-    for prefix in sorted(candidates):
-        url='https://sports.yahoo.co.jp/keiba/race/list/'+prefix
-        try:
-            soup=get(url)
-            text=soup.get_text(' ',strip=True)
-            if not re.search(rf'{day.year}年\s*{day.month}月\s*{day.day}日',text[:1200]):
+            for body, value in harvest(get(url)).items():
+                if value[0]['date'] in wanted:
+                    known.setdefault(body, value)
+        except Exception as e:
+            errors.append(f'{url}: {e}')
+    fetched = set()
+    for _ in range(10):
+        groups = {}
+        for info, _u in known.values():
+            if info['date'] == day:
+                key = (info['venue_code'], info['kai'], info['nichime'])
+                groups.setdefault(key, set()).add(info['race'])
+        incomplete = {k for k, races in groups.items() if races != set(range(1, 13))}
+        if groups and not incomplete:
+            break
+        # 対象日の不完全な開催を優先し、無ければ未取得の既知リンクを開いて展開する。
+        target = None
+        for info, u in known.values():
+            if u in fetched:
                 continue
-            seen.add(prefix)
-            for a in soup.select('a[href]'):
-                href=urljoin(url,a['href'])
-                m=re.search(r'/keiba/race/(?:denma|index|result)/([0-9]{10})(?:[/?#]|$)',href)
-                if m and m.group(1).startswith(prefix) and 1<=int(m.group(1)[-2:])<=12:
-                    rid=m.group(1)
-                    found[rid]='https://sports.yahoo.co.jp/keiba/race/denma/'+rid+'?detail=1'
-            # List pages sometimes link to race pages only through script-rendered UI.
-            # Validate each race individually before accepting it downstream.
-            if not any(r.startswith(prefix) for r in found):
-                for n in range(1,13):
-                    rid=f'{prefix}{n:02d}'
-                    found[rid]='https://sports.yahoo.co.jp/keiba/race/denma/'+rid+'?detail=1'
-        except Exception as e: errors.append(f'{url}: {e}')
-    errors.append(f'Diagnostics: candidate_list_ids={sorted(candidates)}, verified_list_ids={sorted(seen)}')
-    return found,errors
+            key = (info['venue_code'], info['kai'], info['nichime'])
+            if info['date'] == day and key in incomplete:
+                target = u
+                break
+        if target is None:
+            for info, u in known.values():
+                if u not in fetched:
+                    target = u
+                    break
+        if target is None:
+            break
+        fetched.add(target)
+        try:
+            for body, value in harvest(get(target)).items():
+                if value[0]['date'] in wanted:
+                    known.setdefault(body, value)
+        except Exception as e:
+            errors.append(f'{target}: {e}')
+    for info, u in known.values():
+        if info['date'] == day:
+            found[synthetic_rid(info)] = u
+    errors.append(f'Diagnostics: denma_links={len(known)}, target_races={len(found)}')
+    return found, errors
 
 def race_metadata(soup, day, rid, expected_venue=''):
-    """Race ID identifies venue (JRA venue codes), meeting/day and race number.
-    Date must be verified on the DATE-SPECIFIC list page, not inferred from the race ID.
-    """
-    codes={'01':'札幌','02':'函館','03':'福島','04':'新潟','05':'東京',
-           '06':'中山','07':'中京','08':'京都','09':'阪神','10':'小倉'}
-    venue=codes.get(rid[2:4]); number=int(rid[-2:])
-    if not venue or not 1<=number<=12: raise ValueError('Invalid race ID '+rid)
-    if expected_venue and venue!=expected_venue: raise ValueError('Venue mismatch '+rid)
-    title=soup.title.get_text(' ',strip=True) if soup.title else ''
-    page_text=soup.get_text(' ',strip=True)
-    if not re.search(rf'{day.year}年\s*{day.month}月\s*{day.day}日',page_text[:1500]):
-        raise ValueError('Race date not confirmed on entry page '+rid)
-    if '出馬表' not in title and '出走表' not in title and '出馬表' not in soup.get_text(' ',strip=True)[:2000]:
-        raise ValueError('Not verified as an entry page '+rid)
-    return venue,number
-
-def entries_and_history(soup, rid, day):
-    """Parse Yahoo's two aligned tables from a single saved entry page.
-
-    Never infer finish from odds/popularity. Every historical result needs
-    its own date, finishing position and verified field size.
-    """
-    entry_table=soup.select_one('table.hr-tableScrollFix')
-    form_table=soup.select_one('table.hr-tableScroll')
-    if not entry_table or not form_table:
-        raise ValueError(f'Missing paired Yahoo entry/form tables for {rid}')
-    entry_rows=entry_table.select('tr')[1:]
-    form_rows=form_table.select('tr')[1:]
-    if len(entry_rows)!=len(form_rows) or not (2<=len(entry_rows)<=18):
-        raise ValueError(f'Misaligned entrant/form rows: {len(entry_rows)}/{len(form_rows)}')
-    horses=[]; histories=[]; numbers=set(); identities=set()
-    for row,form in zip(entry_rows,form_rows):
-        num_node=row.select_one('.hr-denma__number')
-        name_link=row.select_one('a[href^="/keiba/directory/horse/"]')
-        if num_node is None or name_link is None:
-            raise ValueError('Missing number/name in an entrant row')
-        number_text=num_node.get_text(' ',strip=True)
-        m=re.fullmatch(r'/keiba/directory/horse/(\d+)/?',name_link.get('href',''))
-        if not re.fullmatch(r'\d{1,2}',number_text) or not m:
-            raise ValueError('Invalid number or horse profile URL')
-        number=int(number_text); name=name_link.get_text(' ',strip=True)
-        cid='yahoo:'+m.group(1)
-        if not 1<=number<=18 or not name or number in numbers or cid in identities:
-            raise ValueError('Duplicate or invalid horse identity/number')
-        numbers.add(number);identities.add(cid)
-        horses.append({'number':number,'name':name,'identity_candidate':cid,
-                       'horse_url':'https://sports.yahoo.co.jp'+m.group(0)})
-        runs=[]
-        for cell in form.select('td.hr-denma__third, td.hr-tableScroll__data--race'):
-            date_node=cell.select_one('p.hr-denma__date span')
-            finish_node=cell.select_one('.hr-denma__arrival')
-            if not date_node or not finish_node:continue
-            date_match=re.fullmatch(r'(20\d{2})/(\d{1,2})/(\d{1,2})',date_node.get_text(' ',strip=True))
-            finish_text=finish_node.get_text(' ',strip=True)
-            field_match=re.search(r'(?<!\d)(\d{1,2})頭',cell.get_text(' ',strip=True))
-            if not date_match or not re.fullmatch(r'\d{1,2}',finish_text) or not field_match:continue
-            try:run_day=date(*map(int,date_match.groups()))
-            except ValueError:continue
-            finish=int(finish_text); field=int(field_match.group(1))
-            if run_day>=day or not 1<=finish<=field<=18:continue
-            runs.append({'date':run_day.isoformat(),'finish':finish,'field_size':field,'finish_status':'finished'})
-        dates=[r['date'] for r in runs]
-        if len(dates)!=len(set(dates)):
-            raise ValueError('Duplicate historical race dates: '+name)
-        runs=sorted(runs,key=lambda x:x['date'],reverse=True)[:5]
-        histories.append({'name':name,'identity_candidate':cid,'identity_verified':False,
-                          'runs':runs,'available_runs':len(runs)})
-    if sorted(numbers)!=list(range(1,len(horses)+1)):
-        raise ValueError('Entrant numbers not contiguous; possible incomplete page')
-    return sorted(horses,key=lambda x:x['number']),histories
+    """rid(合成10桁)から競馬場・レース番号を取り出し、出馬表ページの
+    race_headerに印刷された日付と競馬場名で検証する。"""
+    venue = CODES.get(rid[2:4])
+    try:
+        number = int(rid[-2:])
+    except ValueError:
+        number = 0
+    if not venue or not 1 <= number <= 12:
+        raise ValueError('Invalid race ID ' + rid)
+    if expected_venue and venue != expected_venue:
+        raise ValueError('Venue mismatch ' + rid)
+    header = soup.select_one('div.race_header')
+    header_text = header.get_text(' ', strip=True) if header else ''
+    if not re.search(rf'{day.year}年\s*{day.month}月\s*{day.day}日', header_text):
+        raise ValueError('Race date not confirmed on entry page ' + rid)
+    if venue not in header_text:
+        raise ValueError('Venue not confirmed on entry page ' + rid)
+    title = soup.title.get_text(' ', strip=True) if soup.title else ''
+    if '出馬表' not in title:
+        raise ValueError('Not verified as an entry page ' + rid)
+    return venue, number
 
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--mode',choices=['auto','manual'],default='auto');ap.add_argument('--date',default='');ap.add_argument('--venue',default='');ap.add_argument('--race',type=int,default=0)
-    a=ap.parse_args();day=date.fromisoformat(a.date) if a.date else datetime.now(ZoneInfo('Asia/Tokyo')).date();OUT.mkdir(exist_ok=True)
-    if a.mode=='manual' and (a.venue not in VENUES or not 1<=a.race<=12):
-        ap.error('manual requires --venue and --race 1..12')
-    summary={'date':day.isoformat(),'mode':a.mode,'source':'Yahoo!競馬','status':'FAILED','predicted':[],'failed':[],'notes':[]}
-    try:
-        ids,errors=race_links(day);summary['discovery_errors']=errors;summary['discovered_race_ids']=sorted(ids)
-        if not ids:raise RuntimeError('Yahoo date-specific race list yielded no race links; do not claim success')
-        for rid,url in sorted(ids.items()):
-            try:
-                soup=get(url);venue,num=race_metadata(soup,day,rid)
-                if a.mode=='manual' and (venue!=a.venue or num!=a.race):continue
-                horses,form=entries_and_history(soup,rid,day)
-                entries={'race_date':day.isoformat(),'venue':venue,'race_number':num,'race_name':f'{venue}{num}R','posting':False,'horses':horses}
-                history={'target_date':day.isoformat(),'posting':False,'horses':form}
-                prediction=rank(entries,history)
-                directory=OUT/f'{venue}_{num:02d}R';directory.mkdir(exist_ok=True)
-                for filename,obj in [('entries.json',entries),('history.json',history),('prediction.json',prediction)]:
-                    (directory/filename).write_text(json.dumps(obj,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-                lines=[f'{day} {venue}{num}R (Yahoo!競馬; odds unused)']
-                lines.append(f"Scored {prediction['scored_horses']}/{len(prediction['horses'])}; unscored {prediction['unscored_horses']} (no verified history)")
-                lines += [f"{h['rank'] if h['rank'] is not None else '-'} . {h['horse_number']} {h['horse_name']} score={h['form_score'] if h['form_score'] is not None else 'N/A (no history)'}" for h in prediction['horses']]
-                (directory/'prediction.txt').write_text('\n'.join(lines)+'\n',encoding='utf-8')
-                summary['predicted'].append(f'{venue}{num}R')
-                summary.setdefault('unscored_races',[]).extend([f'{venue}{num}R'] if prediction['unscored_horses'] else [])
-                print('\n'.join(lines),flush=True)
-            except Exception as e:
-                summary['failed'].append({'race_id':rid,'error':str(e)})
-                print('FAILED',rid,str(e),flush=True)
-        summary['status']='SUCCESS' if summary['predicted'] and not summary['failed'] else ('PARTIAL' if summary['predicted'] else 'FAILED')
-        if a.mode=='manual' and not summary['predicted']:summary['notes'].append('Requested venue/race not successfully predicted')
-    except Exception as e:summary['notes'].append(str(e));print('ERROR',str(e),flush=True)
-    finally:
-        (OUT/'run_summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-        print('SUMMARY',json.dumps(summary,ensure_ascii=False),flush=True)
-    return 0 if summary['status']=='SUCCESS' else 1
-if __name__=='__main__':sys.exit(main())
+    ap = argparse.ArgumentParser(description='JRA公式の出馬表リンク発見のみ(予想・投稿なし)')
+    ap.add_argument('--date', default='', help='YYYY-MM-DD (blank=today JST)')
+    a = ap.parse_args()
+    day = date.fromisoformat(a.date) if a.date else datetime.now(ZoneInfo('Asia/Tokyo')).date()
+    ids, errors = race_links(day)
+    print(f'{day}: {len(ids)} races')
+    for rid in sorted(ids):
+        print(rid, ids[rid])
+    for e in errors:
+        print('NOTE', e)
+    return 0 if ids else 1
+
+if __name__ == '__main__':
+    sys.exit(main())

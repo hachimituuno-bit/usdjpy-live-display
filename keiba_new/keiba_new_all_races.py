@@ -14,35 +14,25 @@ BASE=Path('keiba_new_results')
 VENUES=('福島','東京','京都','札幌','函館','新潟','中山','中京','阪神','小倉')
 
 def condition(soup, rid):
-    """Yahoo出馬表のRaceInfo領域のみを読み、当該レースの条件を確認する。"""
-    # 診断結果: [class*="RaceInfo"] に「ダート・左 1400m」が存在。
+    """JRA出馬表のrace_header領域のみを読み、当該レースの条件を確認する。"""
     # ページ全体は過去走や別レースの条件が混在するため使用しない。
-    nodes = soup.select('[class*="RaceInfo"]')
-    if not nodes:
-        raise ValueError(f'{rid}: RaceInfo領域が見つかりません')
-    pattern = re.compile(
-        r'(芝|ダート)\s*[・･]?\s*'
-        r'(?:(?:右|左|直線|外|内|外回り|内回り)\s*[・･]?\s*){0,3}'
-        r'(\d{3,4})\s*[mｍ]'
-    )
-    for node in nodes:
-        text = node.get_text(' ', strip=True)
-        # 日付・発走時刻・レース番号がそろう表示だけを採用。
-        if not re.search(rf'(?<!\d){int(rid[-2:])}R(?!\d)', text):
-            continue
-        if '発走' not in text:
-            continue
-        # 障害レースを平地として誤判定しない。
-        if '障害' in text[:180]:
-            raise ValueError(f'{rid}: 障害レースは平地用モデルの対象外')
-        found = {('ダート' if surf == 'ダート' else '芝', int(dist))
-                 for surf, dist in pattern.findall(text[:350])
-                 if 800 <= int(dist) <= 4000}
-        if len(found) == 1:
-            return next(iter(found))
-        if len(found) > 1:
-            raise ValueError(f'{rid}: RaceInfoに複数のコース条件があります {sorted(found)}')
-    raise ValueError(f'{rid}: RaceInfoから芝ダート・距離を確認できません')
+    header = soup.select_one('div.race_header')
+    if header is None:
+        raise ValueError(f'{rid}: race_header領域が見つかりません')
+    # 障害レースを平地として誤判定しない。判定はレースタイトル部で行う。
+    title_node = soup.select_one('div.race_header div.race_title')
+    title_text = title_node.get_text(' ', strip=True) if title_node else header.get_text(' ', strip=True)
+    if '障害' in title_text:
+        raise ValueError(f'{rid}: 障害レースは平地用モデルの対象外')
+    course_node = soup.select_one('div.race_header .cell.course')
+    course_text = course_node.get_text(' ', strip=True) if course_node else ''
+    m = re.search(r'([\d,]{3,5})\s*メートル\s*（\s*(芝|ダート)', course_text)
+    if not m:
+        raise ValueError(f'{rid}: race_headerから芝ダート・距離を確認できません')
+    distance = int(m.group(1).replace(',', ''))
+    if not 800 <= distance <= 4000:
+        raise ValueError(f'{rid}: 距離が範囲外です {distance}')
+    return ('芝' if m.group(2) == '芝' else 'ダート', distance)
 
 def rank_new(horses, venue, surface, distance, day):
     if not 2<=len(horses)<=18 or len({h['horse_number'] for h in horses})!=len(horses):
@@ -78,7 +68,7 @@ def main():
     a=ap.parse_args();day=date.fromisoformat(a.date) if a.date else datetime.now(JST).date()
     if day<datetime.now(JST).date():raise ValueError('過去日の新規予想は禁止。過去日については自動再取得できません')
     BASE.mkdir(exist_ok=True)
-    summary={'date':day.isoformat(),'mode':'auto','status':'FAILED','predicted':[],'held':[],'failed':[],'source':'Yahoo!競馬','coefficient':0.5}
+    summary={'date':day.isoformat(),'mode':'auto','status':'FAILED','predicted':[],'held':[],'failed':[],'source':'JRA公式サイト','coefficient':0.5}
     try:
         ids,errors=race_links(day)
         summary['discovery_errors']=errors
@@ -90,7 +80,7 @@ def main():
         # 不足したレースは保留として扱い、取得できたレースは予想を続行する。
         if len(by_venue)!=3 or any(set(races)!=set(range(1,13)) for races in by_venue.values()):
             print('PARTIAL_DISCOVERY', [(v,len(r)) for v,r in by_venue.items()], flush=True)
-        session=requests.Session();session.headers.update({'User-Agent':'Mozilla/5.0','Accept-Language':'ja-JP,ja;q=0.9'})
+        session=requests.Session();session.headers.update({'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36','Accept-Language':'ja-JP,ja;q=0.9','Referer':'https://www.jra.go.jp/'})
         for venue in VENUES:
             if venue not in by_venue:continue
             for n in range(1,13):
@@ -103,7 +93,7 @@ def main():
                 rid,url=entry
                 try:
                     if datetime.now(JST).date()>day:raise ValueError('対象日が過去になりました')
-                    response=session.get(url,timeout=30);response.raise_for_status();response.encoding=response.apparent_encoding
+                    response=session.get(url,timeout=30);response.raise_for_status();response.encoding='cp932'  # JRAはShift_JIS固定。apparent_encodingはページにより誤判定し文字化け→日付検証失敗になる(2026-12-05実測: 36件中4件)
                     soup=BeautifulSoup(response.text,'html.parser')
                     v,num=race_metadata(soup,day,rid,venue)
                     surface,distance=condition(soup,rid)

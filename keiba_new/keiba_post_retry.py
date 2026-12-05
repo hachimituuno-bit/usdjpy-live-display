@@ -1,14 +1,19 @@
-"""Weekend race posting: JST 01:03-06:33 scheduled checks; delayed weekend starts allowed.
+"""Weekend race posting with JRA-based early posting (Friday mode, JRA edition).
 
-FRIDAY MODE: on Friday (JST) the automatic path targets that weekend's
-Saturday (+1 day) and Sunday (+2 days) instead of the current day, so both
-articles can be generated and posted on Friday afternoon/evening, after the
-weekend entry lists with horse numbers are published (Fri 09:00-10:00 JST).
+Data source is the JRA official site. JRA publishes Saturday's entry list
+with horse numbers on Friday, but Sunday's only on Saturday at 10:00 JST,
+so the automatic path targets:
+- Friday (JST) -> Saturday (+1 day) only: pre-post Saturday's article on
+  Friday afternoon/evening.
+- Saturday (JST) -> that day, plus Sunday (+1 day) once it is 10:00 JST
+  or later: Sunday's article is generated and posted during Saturday
+  daytime, as soon as its entry list is final.
+- Sunday (JST) -> that day only (fallback checks, as before).
 Each target day is processed independently with the same state handling as
 the weekend path (public-feed check, duplicate suppression, persist_pre_send,
 max 6 automatic sends per target day, 60-minute interval). A failure for one
-target day does not skip the other; failures are reported after both days
-have been attempted.
+target day does not skip the other; failures are reported after all target
+days have been attempted.
 
 Manual dispatch intentionally bypasses all publication/duplicate/state restrictions.
 Automatic SMTP retries require a complete, successful Blogger public-feed check.
@@ -126,18 +131,26 @@ def run(cmd):
     return subprocess.run(cmd, check=False).returncode
 
 
-def automatic_targets(local_day):
-    """Target race dates for an automatic (scheduled) run, by JST weekday.
+def automatic_targets(local):
+    """Target race dates for an automatic (scheduled) run, by JST weekday/time.
 
-    Friday -> Saturday (+1) and Sunday (+2) of the same weekend (Friday mode).
-    Saturday / Sunday -> that day only (unchanged weekend behaviour).
-    Any other weekday -> no automatic targets.
+    `local` is the run's start time as a JST datetime.
+    Friday -> Saturday (+1) only (Sunday's JRA entry list is not out yet).
+    Saturday -> that day, plus Sunday (+1) from 10:00 JST, when JRA
+    publishes Sunday's entry list with horse numbers.
+    Sunday -> that day only. Any other weekday -> no automatic targets.
     """
-    weekday = local_day.weekday()
+    day = local.date()
+    weekday = day.weekday()
     if weekday == 4:  # Friday JST
-        return [local_day + timedelta(days=1), local_day + timedelta(days=2)]
-    if weekday in (5, 6):  # Saturday / Sunday JST
-        return [local_day]
+        return [day + timedelta(days=1)]
+    if weekday == 5:  # Saturday JST
+        targets = [day]
+        if local.hour >= 10:
+            targets.append(day + timedelta(days=1))
+        return targets
+    if weekday == 6:  # Sunday JST
+        return [day]
     return []
 
 
@@ -276,10 +289,11 @@ def main():
         print('MANUAL PREVIEW: no SMTP send.', flush=True)
         return
 
-    # Automatic schedule: Friday (JST) pre-posts Saturday + Sunday;
-    # Saturday/Sunday process their own day only. Cron windows are in the
-    # workflow YAML; the weekday decision is made here from the JST date.
-    targets = automatic_targets(local.date())
+    # Automatic schedule (JRA edition): Friday (JST) pre-posts Saturday
+    # only; Saturday processes its own day and, from 10:00 JST, also
+    # pre-posts Sunday; Sunday processes its own day. Cron windows are in
+    # the workflow YAML; the target decision is made here from JST time.
+    targets = automatic_targets(local)
     if not targets:
         print('Outside automatic schedule (Friday/Saturday/Sunday JST); no action.', flush=True)
         return

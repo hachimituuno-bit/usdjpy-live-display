@@ -1,4 +1,10 @@
-"""独立したYahoo!競馬過去走抽出テスト。本番コードは変更しない。"""
+"""JRA公式出馬表からの過去走抽出。出力形式はYahoo!競馬版と同一。
+
+JRAの出馬表(div#syutsuba の table.basic)は、1行に馬番・馬名と
+前走/前々走/3走前/4走前のセル(td.past)を持つ。Yahoo版の5走ではなく
+最大4走までしか載らないため、採点は最大4走で行われる(不足分は
+従来どおり「評価可能な過去走」の範囲で処理される)。
+"""
 import argparse
 import json
 import re
@@ -8,51 +14,60 @@ from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 
-DEFAULT_URL = 'https://sports.yahoo.co.jp/keiba/race/denma/2605050311?detail=1'
+DEFAULT_URL = 'https://www.jra.go.jp/JRADB/accessD.html?CNAME=pw01dde0106202605010120261205/2E'
 VENUES = '札幌 函館 福島 新潟 東京 中山 中京 京都 阪神 小倉'.split()
+
+
+def _parse_run(raw):
+    """過去走セル1件分のテキストを、従来と同じ dict 形式に変換する。"""
+    m = re.search(r'(\d{4})年(\d{1,2})月(\d{1,2})日', raw)
+    if not m:
+        return None
+    date_str = f'{int(m.group(1))}/{int(m.group(2)):02d}/{int(m.group(3)):02d}'
+    rest = raw[m.end():]
+    finish = re.search(r'(\d{1,2})\s*着', rest)
+    field = re.search(r'(\d{1,2})\s*頭', rest)
+    venue = re.search(r'^\s*(' + '|'.join(VENUES) + r')', rest)
+    # 芝・ダート表記を厳密に確認。障害・不明は推測しない。
+    course = re.search(r'(\d{3,4})\s*(芝|ダ)', rest)
+    return {
+        'date': date_str,
+        'finish': int(finish.group(1)) if finish else None,
+        'field_size': int(field.group(1)) if field else None,
+        'venue': venue.group(1) if venue else None,
+        'surface': ('芝' if course.group(2) == '芝' else 'ダート') if course else None,
+        'distance_m': int(course.group(1)) if course else None,
+        'raw_text': raw,
+    }
 
 
 def extract(html):
     soup = BeautifulSoup(html, 'html.parser')
-    names = soup.select_one('table.hr-tableScrollFix')
-    forms = soup.select_one('table.hr-tableScroll')
-    if not names or not forms:
-        raise ValueError('Yahoo出馬表の対応する2テーブルが見つかりません。HTMLを保存して構造を確認してください。')
-    name_rows = names.select('tr')[1:]
-    form_rows = forms.select('tr')[1:]
-    if not name_rows or len(name_rows) != len(form_rows):
-        raise ValueError('出走馬と過去走の行数が一致しません。')
+    table = soup.select_one('div#syutsuba table.basic')
+    if table is None:
+        raise ValueError('JRA出馬表の馬柱テーブルが見つかりません。HTMLを保存して構造を確認してください。')
+    rows = table.select('tr')[1:]
+    if not rows:
+        raise ValueError('出走馬の行がありません。')
     result = []
-    for row, form in zip(name_rows, form_rows):
-        num = row.select_one('.hr-denma__number')
-        name = row.select_one('a[href^="/keiba/directory/horse/"]')
-        if not num or not name:
+    for row in rows:
+        num = row.select_one('td.num')
+        name = row.select_one('td.horse .name a')
+        if num is None or name is None:
+            raise ValueError('馬番または馬名が取得できません。')
+        num_text = num.get_text(strip=True)
+        # 馬番が数字でない(未確定の '-' や空欄)場合は、誤った予想をせず例外にする。
+        if not re.fullmatch(r'\d{1,2}', num_text) or not name.get_text(' ', strip=True):
             raise ValueError('馬番または馬名が取得できません。')
         runs = []
-        for cell in form.select('td.hr-denma__third, td.hr-tableScroll__data--race'):
-            date_node = cell.select_one('p.hr-denma__date span')
-            finish_node = cell.select_one('.hr-denma__arrival')
-            if not date_node or not finish_node:
-                continue
-            date_str = date_node.get_text(' ', strip=True)
-            finish_str = finish_node.get_text(' ', strip=True)
+        for cell in row.select('td.past'):
             raw = cell.get_text(' ', strip=True)
-            if not re.fullmatch(r'20\d{2}/\d{1,2}/\d{1,2}', date_str):
+            if not raw:
                 continue
-            field = re.search(r'(?<!\d)(\d{1,2})頭', raw)
-            # 芝・ダート表記を厳密に確認。障害・不明は推測しない。
-            course = re.search(r'(芝|ダート)(?:[・\s]*(?:右|左|直線|内|外))*[・\s]*(\d{3,4})m', raw)
-            venue = re.search(r'20\d{2}/\d{1,2}/\d{1,2}\s*(' + '|'.join(VENUES) + r')', raw)
-            surface = course.group(1) if course else None
-            distance = int(course.group(2)) if course else None
-            runs.append({
-                'date': date_str, 'finish': int(finish_str) if finish_str.isdigit() else None,
-                'field_size': int(field.group(1)) if field else None,
-                'venue': venue.group(1) if venue else None,
-                'surface': surface, 'distance_m': distance,
-                'raw_text': raw,
-            })
-        result.append({'horse_number': int(num.get_text(strip=True)),
+            run = _parse_run(raw)
+            if run:
+                runs.append(run)
+        result.append({'horse_number': int(num_text),
                        'horse_name': name.get_text(' ', strip=True), 'runs': runs[:5]})
     return result
 
@@ -67,11 +82,12 @@ def main():
         html = Path(a.html).read_text(encoding='utf-8')
     else:
         parsed = urlparse(a.url)
-        if parsed.scheme != 'https' or parsed.hostname != 'sports.yahoo.co.jp' or not re.fullmatch(r'/keiba/race/denma/\d{10}', parsed.path):
-            p.error('sports.yahoo.co.jp の出馬表URLだけを指定してください。')
-        r = requests.get(a.url, timeout=25, headers={'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'ja-JP,ja;q=0.9'})
+        if parsed.scheme != 'https' or parsed.hostname != 'www.jra.go.jp' or not re.fullmatch(r'/JRADB/accessD\.html', parsed.path):
+            p.error('www.jra.go.jp の出馬表URLだけを指定してください。')
+        r = requests.get(a.url, timeout=25, headers={'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'ja-JP,ja;q=0.9',
+                                                     'Referer': 'https://www.jra.go.jp/'})
         r.raise_for_status()
-        r.encoding = r.apparent_encoding
+        r.encoding = 'cp932'  # JRAはShift_JIS固定(apparent_encodingの誤判定対策)
         html = r.text
     data = extract(html)
     Path(a.output).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
