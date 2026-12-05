@@ -5,9 +5,9 @@ with horse numbers on Friday, but Sunday's only on Saturday at 10:00 JST,
 so the automatic path targets:
 - Friday (JST) -> Saturday (+1 day) only: pre-post Saturday's article on
   Friday afternoon/evening.
-- Saturday (JST) -> that day, plus Sunday (+1 day) once it is 10:00 JST
-  or later: Sunday's article is generated and posted during Saturday
-  daytime, as soon as its entry list is final.
+- Saturday (JST) -> that day, plus Sunday (+1 day) once it is 14:00 JST
+  or later: Sunday's entry list is final at 10:00 JST, and generation
+  starts at 14:00 JST to leave a safety margin for publication delays.
 - Sunday (JST) -> that day only (fallback checks, as before).
 Each target day is processed independently with the same state handling as
 the weekend path (public-feed check, duplicate suppression, persist_pre_send,
@@ -131,13 +131,48 @@ def run(cmd):
     return subprocess.run(cmd, check=False).returncode
 
 
+
+def recheck_stale_publications(state, local, earliest_target_iso):
+    """Re-check stale awaiting/delivery_uncertain entries from earlier days.
+
+    Merged from blog-keiba-fix (2026-12-03): previously only the target
+    day was ever verified, so 2026-11-22 stayed 'awaiting_publication'
+    forever even though the post is public, and a late-published post
+    (e.g. 2026-11-29, published 08:34 JST, after the 01:03-06:33 window)
+    was never marked published. Bound to the last 14 days. Days at or
+    after the earliest automatic target are skipped here because
+    process_day() verifies them itself.
+    Returns True when any entry was updated (caller must save state).
+    """
+    cutoff = (local.date() - timedelta(days=14)).isoformat()
+    changed = False
+    for past_day in sorted(state):
+        if past_day >= earliest_target_iso or past_day < cutoff:
+            continue
+        past = state.get(past_day) or {}
+        if past.get('status') not in ('awaiting_publication', 'delivery_uncertain'):
+            continue
+        url, verified = public_post(past_day)
+        if url:
+            past['status'] = 'published'
+            past['public_url'] = url
+            past['published_verified_utc'] = datetime.now(UTC).isoformat()
+            past.pop('last_error', None)
+            past.pop('next_attempt_utc', None)
+            changed = True
+            print('Stale publication VERIFIED:', past_day, url, flush=True)
+        elif not verified:
+            print('Stale publication check unavailable for', past_day, '; leaving as-is', flush=True)
+    return changed
+
+
 def automatic_targets(local):
     """Target race dates for an automatic (scheduled) run, by JST weekday/time.
 
     `local` is the run's start time as a JST datetime.
     Friday -> Saturday (+1) only (Sunday's JRA entry list is not out yet).
-    Saturday -> that day, plus Sunday (+1) from 10:00 JST, when JRA
-    publishes Sunday's entry list with horse numbers.
+    Saturday -> that day, plus Sunday (+1) from 14:00 JST (JRA
+    publishes Sunday's entry list at 10:00 JST; 14:00 leaves a margin).
     Sunday -> that day only. Any other weekday -> no automatic targets.
     """
     day = local.date()
@@ -146,7 +181,7 @@ def automatic_targets(local):
         return [day + timedelta(days=1)]
     if weekday == 5:  # Saturday JST
         targets = [day]
-        if local.hour >= 10:
+        if local.hour >= 14:
             targets.append(day + timedelta(days=1))
         return targets
     if weekday == 6:  # Sunday JST
@@ -290,7 +325,7 @@ def main():
         return
 
     # Automatic schedule (JRA edition): Friday (JST) pre-posts Saturday
-    # only; Saturday processes its own day and, from 10:00 JST, also
+    # only; Saturday processes its own day and, from 14:00 JST, also
     # pre-posts Sunday; Sunday processes its own day. Cron windows are in
     # the workflow YAML; the target decision is made here from JST time.
     targets = automatic_targets(local)
@@ -299,6 +334,8 @@ def main():
         return
 
     state = load()
+    if recheck_stale_publications(state, local, targets[0].isoformat()):
+        save(state)
     failures = []
     for target in targets:
         day = target.isoformat()
