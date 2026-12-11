@@ -25,5 +25,13 @@
     "public_url": "https://hachinosuke7.blogspot.com/2026/12/2026126_0207021506.html",
     "published_verified_utc": "2026-12-05T18:36:28.362612+00:00",
     "status": "published"
+  },
+  "2026-12-12": {
+    "attempts": 1,
+    "auto_send_attempts": 1,
+    "first_send_utc": "2026-12-11T21:53:51.696299+00:00",
+    "last_attempt_utc": "2026-12-11T21:52:37.737551+00:00",
+    "last_auto_send_utc": "2026-12-11T21:53:51.696308+00:00",
+    "status": "delivery_uncertain"
   }
 }
