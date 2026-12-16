@@ -340,15 +340,21 @@ def publish_trivia(state, today):
     return True
 
 
-def new_series(number):
+def new_series(number, fixed_title=None, published_recap=''):
     genre = GENRES[(number - 1) % len(GENRES)]
+    fixed = ''
+    if fixed_title:
+        fixed += f'\n- シリーズタイトルは「{fixed_title}」に固定する（変更しない）。'
+    if published_recap:
+        fixed += (f'\n- 第1話は公開済み。そのあらすじ：{published_recap}'
+                  '\n- 構成案の第1話は公開済みの内容に合わせ、第2話以降はその続きとして設計する。')
     prompt = f'''オリジナル連載小説の「全30話の設計図」を作成してください。本文はまだ書かない。
 シリーズ番号：{number}、ジャンル：{genre}
 主な読者：日本語のWeb連載を読む人。
 必須条件：
 - 全30話で完結し、途中で設定が矛盾しない。第1話ですぐに事件が起きる。
 - 各話に新展開と明確な目的があり、最終話で伏線を回収する。
-- 既存作品・有名キャラクターの模倣をしない。架空の人物と場所を使用する。
+- 既存作品・有名キャラクターの模倣をしない。架空の人物と場所を使用する。{fixed}
 - 怖い・暗いジャンルでも過度に残酷な描写は避ける。
 - 30話それぞれの「今回起こること」を一文で計画する。
 出力はJSONだけ：
@@ -358,7 +364,7 @@ def new_series(number):
         result = gemini(prompt)
         if isinstance(result, dict) and isinstance(result.get('outlines'), list) and len(result['outlines']) == 30:
             if all(str(result.get(k, '')).strip() for k in ('series_title', 'premise', 'characters', 'secret')):
-                return {'genre': genre, 'series_title': result['series_title'], 'premise': result['premise'],
+                return {'genre': genre, 'series_title': fixed_title or result['series_title'], 'premise': result['premise'],
                         'characters': result['characters'], 'secret': result['secret'], 'outlines': result['outlines'],
                         'recap': '', 'previous_url': ''}
     raise RuntimeError('全30話の構成案を作れなかったため投稿しません')
@@ -408,6 +414,24 @@ def _find_public_story_post(title, sent_at_jst=None):
     return None
 
 
+def _rebuild_series_for_pending(state, pending):
+    """Recover a series plan that was never saved to state.
+
+    Series-rollover bug found 2026-12-16: publish_story kept a newly
+    created series in a local variable, so the saved state held
+    series=None next to the pending episode and every later
+    confirmation failed with '確認待ち作品名が一致しません'.
+    Rebuild the plan under the already-published title, seeded with
+    the pending recap, instead of stopping forever.
+    """
+    series = new_series(int(pending['series_number']),
+                        fixed_title=pending.get('series_title'),
+                        published_recap=str(pending.get('recap', '')))
+    state['series'] = series
+    print('保存されていなかった作品設定を、公開済みタイトルで再構築しました')
+    return series
+
+
 def _confirm_pending_story(state):
     """Commit an episode only after its public Blogger URL is verified."""
     pending = state.get('pending_story_publication')
@@ -431,11 +455,12 @@ def _confirm_pending_story(state):
     if int(state.get('series_number', 0)) != int(pending['series_number']):
         raise RuntimeError('確認待ち作品番号が一致しません。手動確認が必要です。')
 
-    series = state.get('series')
-    if not series or str(series.get('series_title')) != pending.get('series_title'):
-        raise RuntimeError('確認待ち作品名が一致しません。手動確認が必要です。')
-
     ep = int(pending['episode'])
+    series = state.get('series')
+    if not series and ep < 30:
+        series = _rebuild_series_for_pending(state, pending)
+    if ep < 30 and str(series.get('series_title')) != pending.get('series_title'):
+        raise RuntimeError('確認待ち作品名が一致しません。手動確認が必要です。')
     state['last_story_date'] = pending['date']
     state.setdefault('published', []).append({
         'kind': 'story', 'date': pending['date'],
@@ -478,6 +503,8 @@ def publish_story(state, today):
                 raise RuntimeError('自動投稿を保留: 公開未確認の話数は二重投稿防止のため再送信しません。') from exc
             print('手動実行: 公開未確認の同じ話数を明示的に再送信します:', exc)
             pending = state['pending_story_publication']
+            if not state.get('series'):
+                _rebuild_series_for_pending(state, pending)
             if (int(state.get('episode', 0)) != int(pending.get('episode', -1))
                     or int(state.get('series_number', 0)) != int(pending.get('series_number', -1))
                     or not state.get('series')
@@ -515,6 +542,8 @@ def publish_story(state, today):
     if not 1 <= episode <= 30:
         raise RuntimeError('話数に異常があります。投稿を停止')
     series = state.get('series') or new_series(number)
+    # 新シリーズの設計図も必ず状態へ保存する（保存忘れが2026-12-16の停止原因）。
+    state['series'] = series
     outline = str(series['outlines'][episode - 1])
     previous = series.get('recap', '')
     final = (episode == 30)
