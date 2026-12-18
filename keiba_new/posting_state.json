@@ -54,6 +54,8 @@
     "first_send_utc": "2026-12-18T11:10:40.371891+00:00",
     "last_attempt_utc": "2026-12-18T11:09:22.161006+00:00",
     "last_auto_send_utc": "2026-12-18T11:10:40.371906+00:00",
-    "status": "delivery_uncertain"
+    "last_error": "SMTP accepted; awaiting Blogger publication verification",
+    "smtp_accepted_utc": "2026-12-18T11:10:45.007059+00:00",
+    "status": "awaiting_publication"
   }
 }
