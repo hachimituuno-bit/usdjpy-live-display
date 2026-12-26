@@ -87,8 +87,9 @@
     "first_send_utc": "2026-12-26T11:26:10.309736+00:00",
     "last_attempt_utc": "2026-12-26T11:25:21.635285+00:00",
     "last_auto_send_utc": "2026-12-26T11:26:10.309748+00:00",
-    "last_error": "SMTP accepted; awaiting Blogger publication verification",
+    "public_url": "https://hachinosuke7.blogspot.com/2026/12/20261227.html",
+    "published_verified_utc": "2026-12-26T16:56:15.012173+00:00",
     "smtp_accepted_utc": "2026-12-26T11:26:13.105470+00:00",
-    "status": "awaiting_publication"
+    "status": "published"
   }
 }
