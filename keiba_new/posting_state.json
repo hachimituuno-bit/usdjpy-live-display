@@ -80,5 +80,13 @@
     "published_verified_utc": "2026-12-25T18:57:07.269304+00:00",
     "smtp_accepted_utc": "2026-12-25T12:04:32.598730+00:00",
     "status": "published"
+  },
+  "2026-12-27": {
+    "attempts": 1,
+    "auto_send_attempts": 1,
+    "first_send_utc": "2026-12-26T11:26:10.309736+00:00",
+    "last_attempt_utc": "2026-12-26T11:25:21.635285+00:00",
+    "last_auto_send_utc": "2026-12-26T11:26:10.309748+00:00",
+    "status": "delivery_uncertain"
   }
 }
