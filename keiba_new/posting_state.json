@@ -91,5 +91,11 @@
     "published_verified_utc": "2026-12-26T16:56:15.012173+00:00",
     "smtp_accepted_utc": "2026-12-26T11:26:13.105470+00:00",
     "status": "published"
+  },
+  "2027-01-02": {
+    "attempts": 1,
+    "last_attempt_utc": "2027-01-01T13:31:54.439198+00:00",
+    "last_error": "Prediction generation failed",
+    "status": "failed"
   }
 }
