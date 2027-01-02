@@ -99,8 +99,8 @@
     "status": "failed"
   },
   "2027-01-03": {
-    "attempts": 1,
-    "last_attempt_utc": "2027-01-02T11:56:24.087097+00:00",
+    "attempts": 2,
+    "last_attempt_utc": "2027-01-02T17:51:23.638473+00:00",
     "last_error": "Prediction generation failed",
     "status": "failed"
   }
