@@ -93,8 +93,14 @@
     "status": "published"
   },
   "2027-01-02": {
-    "attempts": 3,
-    "last_attempt_utc": "2027-01-01T23:25:58.867438+00:00",
+    "attempts": 4,
+    "last_attempt_utc": "2027-01-02T11:56:21.386245+00:00",
+    "last_error": "Prediction generation failed",
+    "status": "failed"
+  },
+  "2027-01-03": {
+    "attempts": 1,
+    "last_attempt_utc": "2027-01-02T11:56:24.087097+00:00",
     "last_error": "Prediction generation failed",
     "status": "failed"
   }
